@@ -1,0 +1,22 @@
+# dependencies
+node_modules/
+
+# secrets and local configuration — never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# runtime artefacts
+logs/
+*.log
+coverage/
+.local-uploads/
+uploads/
+tmp/
+.DS_Store
+
+# editors
+.idea/
+.vscode/
