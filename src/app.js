@@ -11,7 +11,7 @@ import { createApiRouter } from './routes/index.js';
 import { loadConfig } from './config/index.js';
 import { createLogger } from './lib/logger.js';
 import { AppError } from './lib/errors.js';
-import { ping } from './db/index.js';
+import { ping, databaseName } from './db/index.js';
 
 /**
  * Builds the Express application. Exported separately from the server so tests
@@ -97,7 +97,9 @@ export function createApp(config = loadConfig(), options = {}) {
   app.get('/api/v1/health', async (req, res) => {
     try {
       const db = await ping();
-      res.json({ data: { status: 'ok', db: db.mode, uptimeSeconds: Math.round(process.uptime()) } });
+      res.json({
+        data: { status: 'ok', db: db.mode, database: databaseName(), uptimeSeconds: Math.round(process.uptime()) }
+      });
     } catch (error) {
       res.status(503).json({ data: { status: 'unavailable' } });
     }

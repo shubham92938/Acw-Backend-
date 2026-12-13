@@ -141,4 +141,36 @@ describe('configuration validation', () => {
   it('refuses s3 storage without a bucket', () => {
     assert.throws(() => loadConfig({ ...base, STORAGE_DRIVER: 's3' }), /S3_BUCKET/);
   });
+
+  it('refuses a MongoDB URI with no database name (avoids the silent "test" db)', () => {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...base,
+          NODE_ENV: 'development',
+          MONGODB_URI: 'mongodb+srv://user:pass@cluster0.example.mongodb.net/'
+        }),
+      /MONGODB_DB_NAME/
+    );
+  });
+
+  it('accepts the database name from the URI path or from MONGODB_DB_NAME', () => {
+    assert.equal(
+      loadConfig({
+        ...base,
+        NODE_ENV: 'development',
+        MONGODB_URI: 'mongodb+srv://user:pass@cluster0.example.mongodb.net/acw?retryWrites=true'
+      }).env.MONGODB_DB_NAME,
+      ''
+    );
+    assert.equal(
+      loadConfig({
+        ...base,
+        NODE_ENV: 'development',
+        MONGODB_URI: 'mongodb+srv://user:pass@cluster0.example.mongodb.net/',
+        MONGODB_DB_NAME: 'acw'
+      }).env.MONGODB_DB_NAME,
+      'acw'
+    );
+  });
 });
