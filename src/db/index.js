@@ -132,8 +132,28 @@ export async function connect(config) {
     retryWrites: true
   });
   await client.connect();
-  const db = client.db(); // database name comes from the URI
-  state = { mode: 'mongo', client, db, uri: env.MONGODB_URI.replace(/\/\/([^@/]+)@/, '//***@') };
+
+  // Prefer MONGODB_DB_NAME; otherwise the path component of the URI. Never let
+  // the driver silently fall back to its "test" database.
+  const fromUri = (() => {
+    const match = /^mongodb(?:\+srv)?:\/\/[^/]+\/([^?/]+)/.exec(env.MONGODB_URI);
+    return match ? decodeURIComponent(match[1]) : '';
+  })();
+  const dbName = (env.MONGODB_DB_NAME || fromUri || '').trim();
+  if (!dbName) {
+    await client.close();
+    throw new Error(
+      'No MongoDB database name configured. Set MONGODB_DB_NAME, or include it in MONGODB_URI (…mongodb.net/acw?retryWrites=true).'
+    );
+  }
+  const db = client.db(dbName);
+  state = {
+    mode: 'mongo',
+    client,
+    db,
+    dbName,
+    uri: env.MONGODB_URI.replace(/\/\/([^@/]+)@/, '//***@')
+  };
   return state;
 }
 
@@ -174,6 +194,8 @@ export async function withTransaction(fn) {
     await session.endSession();
   }
 }
+
+export const databaseName = () => state.dbName || null;
 
 export async function ping() {
   ensureConnected();

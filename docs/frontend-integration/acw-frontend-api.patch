@@ -1,0 +1,888 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..74bea5b
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,10 @@
++# Leave VITE_API_URL empty to keep the workspace as a local preview (default).
++#
++# Local development with the API on port 4000:
++#   VITE_API_URL=/api/v1     (uses the Vite dev proxy below)
++# or call the API origin directly:
++#   VITE_API_URL=http://localhost:4000/api/v1
++#
++# Do not put secrets in VITE_* variables — they are inlined into the browser
++# bundle and are public.
++VITE_API_URL=
+diff --git a/src/api/AuthContext.jsx b/src/api/AuthContext.jsx
+new file mode 100644
+index 0000000..165e4e4
+--- /dev/null
++++ b/src/api/AuthContext.jsx
+@@ -0,0 +1,92 @@
++import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
++import api, { isApiConfigured, setAccessToken, setUnauthorizedHandler } from './client.js';
++
++/**
++ * Staff session state.
++ *
++ * When VITE_API_URL is not set this provider is inert and reports
++ * `configured: false`; the workspace stays a local preview.
++ *
++ * When it IS set, the workspace requires a real signed-in staff account.
++ */
++const AuthContext = createContext(null);
++
++export function AuthProvider({ children }) {
++  const [user, setUser] = useState(null);
++  const [capabilities, setCapabilities] = useState([]);
++  const [status, setStatus] = useState(isApiConfigured ? 'checking' : 'preview');
++  const [error, setError] = useState('');
++
++  // A 401 anywhere in the app means the session is gone.
++  useEffect(() => {
++    setUnauthorizedHandler(() => {
++      setAccessToken(null);
++      setUser(null);
++      setStatus('signed_out');
++    });
++  }, []);
++
++  // Try to resume from the httpOnly refresh cookie on first load.
++  useEffect(() => {
++    if (!isApiConfigured) return;
++    let cancelled = false;
++    (async () => {
++      const session = await api.restoreSession();
++      if (cancelled) return;
++      if (session) {
++        setUser(session.user);
++        setCapabilities(session.capabilities || []);
++        setStatus('signed_in');
++      } else {
++        setStatus('signed_out');
++      }
++    })();
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  const login = useCallback(async (email, password) => {
++    setError('');
++    setStatus('signing_in');
++    try {
++      const payload = await api.login(email, password);
++      setAccessToken(payload.data.accessToken);
++      const me = await api.me();
++      setUser(me.data.user);
++      setCapabilities(me.data.capabilities || []);
++      setStatus('signed_in');
++      return true;
++    } catch (caught) {
++      setError(caught.message || 'Sign-in failed.');
++      setStatus('signed_out');
++      return false;
++    }
++  }, []);
++
++  const logout = useCallback(async () => {
++    try {
++      await api.logout();
++    } catch {
++      /* the local session is cleared regardless */
++    }
++    setAccessToken(null);
++    setUser(null);
++    setCapabilities([]);
++    setStatus('signed_out');
++  }, []);
++
++  const can = useCallback(
++    capability => capabilities.includes('*') || capabilities.includes(capability),
++    [capabilities]
++  );
++
++  const value = useMemo(
++    () => ({ configured: isApiConfigured, user, capabilities, status, error, login, logout, can, setError }),
++    [user, capabilities, status, error, login, logout, can]
++  );
++
++  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
++}
++
++export const useAuth = () => useContext(AuthContext);
+diff --git a/src/api/RequireStaff.jsx b/src/api/RequireStaff.jsx
+new file mode 100644
+index 0000000..604f28f
+--- /dev/null
++++ b/src/api/RequireStaff.jsx
+@@ -0,0 +1,52 @@
++import React from 'react';
++import { Link } from 'react-router-dom';
++import { useAuth } from './AuthContext.jsx';
++import SignIn from './SignIn.jsx';
++
++/**
++ * Guards the ERP workspace.
++ *
++ * - VITE_API_URL unset  → children render unchanged (local preview mode)
++ * - session checking     → small loading state
++ * - signed out           → SignIn
++ * - signed in            → children
++ *
++ * This is a UX gate only. Every request is still authorized by the server; the
++ * frontend cannot grant itself access.
++ */
++export default function RequireStaff({ children }) {
++  const { configured, status } = useAuth();
++
++  if (!configured) return children;
++
++  if (status === 'checking') {
++    return (
++      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', fontFamily: 'inherit' }}>
++        <p role="status">Checking your session…</p>
++      </div>
++    );
++  }
++
++  if (status !== 'signed_in') return <SignIn />;
++
++  return (
++    <>
++      {children}
++      <SignedInBadge />
++    </>
++  );
++}
++
++/** Small, unobtrusive reminder of who is signed in, with a way out. */
++function SignedInBadge() {
++  const { user, logout } = useAuth();
++  if (!user) return null;
++  return (
++    <div className="staff-badge" title={`Signed in as ${user.email}`}>
++      <span>{user.name}</span>
++      <small>{user.role}</small>
++      <button type="button" onClick={logout}>Sign out</button>
++      <Link to="/">Website</Link>
++    </div>
++  );
++}
+diff --git a/src/api/SignIn.jsx b/src/api/SignIn.jsx
+new file mode 100644
+index 0000000..2276f83
+--- /dev/null
++++ b/src/api/SignIn.jsx
+@@ -0,0 +1,75 @@
++import React, { useState } from 'react';
++import { LockKeyhole } from 'lucide-react';
++import { useAuth } from './AuthContext.jsx';
++import './signin.css';
++
++/**
++ * Staff sign-in. Only rendered when the API is configured and the visitor has
++ * no session — the public website never shows it.
++ *
++ * Wording is deliberately precise: it does not claim the account is secure, and
++ * it points staff at their administrator for credentials.
++ */
++export default function SignIn() {
++  const { login, status, error, setError } = useAuth();
++  const [email, setEmail] = useState('');
++  const [password, setPassword] = useState('');
++  const busy = status === 'signing_in';
++
++  async function submit(event) {
++    event.preventDefault();
++    setError('');
++    await login(email.trim(), password);
++  }
++
++  return (
++    <div className="signin">
++      <div className="signin-card">
++        <div className="signin-brand">
++          <span className="signin-badge"><LockKeyhole size={18}/></span>
++          <div>
++            <span className="eyebrow">ACW CONSTRUCTION WORKSPACE</span>
++            <h1>Staff sign-in</h1>
++          </div>
++        </div>
++
++        <p className="signin-note">
++          This is a live workspace. Records you see and change are saved to the company database and
++          visible to other staff according to their access.
++        </p>
++
++        <form onSubmit={submit} className="signin-form">
++          <label>
++            Work email
++            <input
++              type="email"
++              autoComplete="username"
++              required
++              value={email}
++              onChange={event => setEmail(event.target.value)}
++              placeholder="you@example.com"
++            />
++          </label>
++          <label>
++            Password
++            <input
++              type="password"
++              autoComplete="current-password"
++              required
++              value={password}
++              onChange={event => setPassword(event.target.value)}
++            />
++          </label>
++          {error && <p className="signin-error" role="alert">{error}</p>}
++          <button type="submit" className="signin-submit" disabled={busy}>
++            {busy ? 'Signing in…' : 'Sign in'}
++          </button>
++        </form>
++
++        <p className="signin-help">
++          No account? Ask an ACW administrator to create one for you — accounts are not self-service.
++        </p>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/api/client.js b/src/api/client.js
+new file mode 100644
+index 0000000..e4185ba
+--- /dev/null
++++ b/src/api/client.js
+@@ -0,0 +1,132 @@
++/**
++ * Minimal ACW API client — no dependencies.
++ *
++ * Activated only when VITE_API_URL is set at build/dev time. Without it the
++ * workspace stays a local preview and nothing here is used.
++ *
++ * Auth model: short-lived access token in memory + httpOnly refresh cookie.
++ * The access token is deliberately NOT written to localStorage, so an XSS bug
++ * cannot exfiltrate a long-lived credential.
++ */
++const BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
++
++export const isApiConfigured = Boolean(BASE);
++
++let accessToken = null;
++let onUnauthorized = null;
++
++export const setAccessToken = token => {
++  accessToken = token || null;
++};
++export const getAccessToken = () => accessToken;
++export const setUnauthorizedHandler = handler => {
++  onUnauthorized = handler;
++};
++
++export class ApiError extends Error {
++  constructor(payload, status) {
++    super(payload?.error?.message || 'The request failed.');
++    this.name = 'ApiError';
++    this.status = status;
++    this.code = payload?.error?.code || 'UNKNOWN';
++    this.details = payload?.error?.details || [];
++    this.requestId = payload?.error?.requestId;
++  }
++}
++
++async function request(path, { method = 'GET', body, form, retry = true } = {}) {
++  if (!isApiConfigured) throw new Error('VITE_API_URL is not configured.');
++  const headers = {};
++  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
++  if (body !== undefined) headers['Content-Type'] = 'application/json';
++
++  let response;
++  try {
++    response = await fetch(`${BASE}${path}`, {
++      method,
++      headers,
++      credentials: 'include',
++      body: form ?? (body !== undefined ? JSON.stringify(body) : undefined)
++    });
++  } catch {
++    throw new ApiError({ error: { code: 'NETWORK_ERROR', message: 'Cannot reach the ACW API. Check that the server is running.' } }, 0);
++  }
++
++  if (response.status === 401 && retry && accessToken) {
++    const refreshed = await tryRefresh();
++    if (refreshed) return request(path, { method, body, form, retry: false });
++  }
++  if (response.status === 401 && onUnauthorized) onUnauthorized();
++
++  if (response.status === 204) return null;
++  const payload = await response.json().catch(() => ({}));
++  if (!response.ok) throw new ApiError(payload, response.status);
++  return payload;
++}
++
++async function tryRefresh() {
++  try {
++    const response = await fetch(`${BASE}/auth/refresh`, { method: 'POST', credentials: 'include' });
++    if (!response.ok) return false;
++    const payload = await response.json();
++    setAccessToken(payload?.data?.accessToken);
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++const qs = params => {
++  const search = new URLSearchParams();
++  for (const [key, value] of Object.entries(params || {})) {
++    if (value !== undefined && value !== null && value !== '') search.set(key, value);
++  }
++  const text = search.toString();
++  return text ? `?${text}` : '';
++};
++
++export const api = {
++  login: (email, password) => request('/auth/login', { method: 'POST', body: { email, password } }),
++  logout: () => request('/auth/logout', { method: 'POST' }),
++  me: () => request('/auth/me'),
++  restoreSession: async () => {
++    const ok = await tryRefresh();
++    if (!ok) return null;
++    try {
++      const payload = await request('/auth/me');
++      return payload.data;
++    } catch {
++      return null;
++    }
++  },
++
++  customers: params => request(`/customers${qs(params)}`),
++  customer: id => request(`/customers/${id}`),
++  createCustomer: body => request('/customers', { method: 'POST', body }),
++  updateCustomer: (id, body) => request(`/customers/${id}`, { method: 'PATCH', body }),
++
++  projects: params => request(`/projects${qs(params)}`),
++  project: id => request(`/projects/${id}`),
++  createProject: body => request('/projects', { method: 'POST', body }),
++  updateProject: (id, body) => request(`/projects/${id}`, { method: 'PATCH', body }),
++  stages: id => request(`/projects/${id}/stages`),
++  createStage: (id, body) => request(`/projects/${id}/stages`, { method: 'POST', body }),
++  updateStage: (id, stageId, body) => request(`/projects/${id}/stages/${stageId}`, { method: 'PATCH', body }),
++
++  files: params => request(`/files${qs(params)}`),
++  uploadFile: form => request('/files', { method: 'POST', form }),
++  /** Authorized blob fetch — never a public storage URL. */
++  downloadFile: async id => {
++    const response = await fetch(`${BASE}/files/${id}/download`, {
++      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
++      credentials: 'include'
++    });
++    if (!response.ok) {
++      const payload = await response.json().catch(() => ({}));
++      throw new ApiError(payload, response.status);
++    }
++    return response.blob();
++  }
++};
++
++export default api;
+diff --git a/src/api/liveRecords.js b/src/api/liveRecords.js
+new file mode 100644
+index 0000000..f2ca13b
+--- /dev/null
++++ b/src/api/liveRecords.js
+@@ -0,0 +1,126 @@
++/**
++ * Adapter between the API and the workspace's existing record shape.
++ *
++ * The workspace components were written against camelCase preview records with
++ * string ids (`sample-customer-1`). The API returns Mongo ObjectId strings and
++ * the same field names, so mapping is mostly pass-through — this file exists so
++ * the mapping lives in ONE auditable place instead of being scattered through
++ * components.
++ *
++ * Only modules with a working API are mapped. Everything else keeps its
++ * preview data and its "preview" labels.
++ */
++import api from './client.js';
++
++/** Modules backed by the API today. */
++export const LIVE_MODULES = new Set(['customers', 'projects', 'stages', 'documents', 'dashboard']);
++
++const statusLabel = {
++  in_progress: 'In Progress',
++  not_started: 'Not Started',
++  pending_approval: 'Pending Approval',
++  on_hold: 'On Hold',
++  handed_over: 'Handed Over'
++};
++
++const titleCase = value =>
++  String(value || '')
++    .split('_')
++    .filter(Boolean)
++    .map(word => word[0].toUpperCase() + word.slice(1))
++    .join(' ');
++
++export const label = value => statusLabel[value] || titleCase(value);
++
++export const toCustomer = row => ({
++  id: row.id,
++  name: row.name,
++  phone: row.phone || '',
++  email: row.email || '',
++  city: row.city || '',
++  status: label(row.status),
++  notes: row.notes || '',
++  projectCount: row.projectCounts?.total ?? 0,
++  source: row.source || ''
++});
++
++export const toProject = row => ({
++  id: row.id,
++  name: row.name,
++  customerId: row.customerId,
++  customerName: row.customerName || '',
++  type: label(row.type),
++  location: row.location || '',
++  status: label(row.status),
++  startDate: row.startDate || '',
++  completionDate: row.targetCompletionDate || '',
++  description: row.description || ''
++});
++
++export const toStage = row => ({
++  id: row.id,
++  projectId: row.projectId,
++  name: row.name,
++  assignee: row.assigneeName || '',
++  plannedStart: row.plannedStart || '',
++  plannedDate: row.plannedEnd || '',
++  progress: row.progress ?? 0,
++  status: label(row.status)
++});
++
++export const toDocument = row => ({
++  id: row.id,
++  projectId: row.projectId,
++  name: row.title,
++  category: label(row.category),
++  mimeType: row.mimeType,
++  size: row.size,
++  version: row.version,
++  downloadUrl: row.downloadUrl,
++  notes: row.description || ''
++});
++
++/**
++ * Fetches the modules the API can serve and returns a partial record set.
++ * Callers merge this over the preview records, so modules without an API keep
++ * working exactly as before.
++ */
++export async function fetchLiveRecords({ pages = 2 } = {}) {
++  const [customers, projects] = await Promise.all([
++    api.customers({ limit: 100, page: 1 }),
++    api.projects({ limit: 100, page: 1 })
++  ]);
++
++  const customerRows = customers.data || [];
++  const projectRows = projects.data || [];
++
++  // Stages per project (bounded to keep the first load fast).
++  const stageResults = await Promise.all(
++    projectRows.slice(0, 25).map(project => api.stages(project.id).then(payload => payload.data).catch(() => []))
++  );
++
++  const [files] = await Promise.all([api.files({ limit: 100 }).catch(() => ({ data: [] }))]);
++
++  return {
++    customers: customerRows.map(toCustomer),
++    projects: projectRows.map(toProject),
++    stages: stageResults.flat().map(toStage),
++    documents: (files.data || []).map(toDocument),
++    enquiries: [],
++    materialPlans: [],
++    materialSupplies: [],
++    dailyWork: [],
++    workers: [],
++    attendance: [],
++    estimates: [],
++    expenses: [],
++    invoices: [],
++    payments: [],
++    ledger: [],
++    communications: [],
++    team: [],
++    reports: [],
++    notifications: [],
++    settings: []
++  };
++}
+diff --git a/src/api/signin.css b/src/api/signin.css
+new file mode 100644
+index 0000000..2e3661c
+--- /dev/null
++++ b/src/api/signin.css
+@@ -0,0 +1,128 @@
++.signin {
++  min-height: 100vh;
++  display: grid;
++  place-items: center;
++  padding: 32px 20px;
++  background: var(--forest, #14301f);
++  background-image: radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.08), transparent 55%);
++}
++
++.signin-card {
++  width: 100%;
++  max-width: 420px;
++  background: #fff;
++  border-radius: 18px;
++  padding: 30px 28px 26px;
++  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
++}
++
++.signin-brand {
++  display: flex;
++  align-items: center;
++  gap: 14px;
++  margin-bottom: 16px;
++}
++
++.signin-badge {
++  display: grid;
++  place-items: center;
++  width: 40px;
++  height: 40px;
++  border-radius: 12px;
++  background: #e8f1ea;
++  color: #1d5c3a;
++  flex: none;
++}
++
++.signin-brand h1 {
++  margin: 4px 0 0;
++  font-size: 1.3rem;
++  letter-spacing: -0.01em;
++}
++
++.signin-note,
++.signin-help {
++  font-size: 0.82rem;
++  line-height: 1.5;
++  color: #555;
++  margin: 0 0 18px;
++}
++
++.signin-help {
++  margin: 18px 0 0;
++  padding-top: 16px;
++  border-top: 1px solid #e6e6e6;
++}
++
++.signin-form {
++  display: grid;
++  gap: 14px;
++}
++
++.signin-form label {
++  display: grid;
++  gap: 6px;
++  font-size: 0.78rem;
++  font-weight: 600;
++  letter-spacing: 0.03em;
++  text-transform: uppercase;
++  color: #3d4a42;
++}
++
++.signin-form input {
++  width: 100%;
++  padding: 11px 12px;
++  border: 1px solid #cfd8d1;
++  border-radius: 9px;
++  font: inherit;
++  font-size: 0.95rem;
++  text-transform: none;
++  letter-spacing: normal;
++  color: #16211b;
++  background: #fbfdfb;
++}
++
++.signin-form input:focus {
++  outline: 2px solid #1d5c3a;
++  outline-offset: 1px;
++  border-color: #1d5c3a;
++}
++
++.signin-submit {
++  margin-top: 4px;
++  padding: 12px 16px;
++  border: 0;
++  border-radius: 9px;
++  background: #1d5c3a;
++  color: #fff;
++  font: inherit;
++  font-weight: 600;
++  cursor: pointer;
++}
++
++.signin-submit:hover:not(:disabled) {
++  background: #174a2f;
++}
++
++.signin-submit:disabled {
++  opacity: 0.65;
++  cursor: progress;
++}
++
++.signin-error {
++  margin: 0;
++  padding: 10px 12px;
++  border-radius: 8px;
++  background: #fdecea;
++  color: #a5241a;
++  font-size: 0.85rem;
++}
++
++@media (prefers-color-scheme: dark) {
++  .signin-card { background: #141a16; }
++  .signin-brand h1 { color: #f2f5f3; }
++  .signin-note, .signin-help { color: #a9b3ac; }
++  .signin-form label { color: #c3cdc6; }
++  .signin-form input { background: #1b231d; border-color: #33403a; color: #f2f5f3; }
++  .signin-help { border-top-color: #2a3530; }
++}
+diff --git a/src/main.jsx b/src/main.jsx
+index d66d4e7..36304da 100644
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -4,6 +4,8 @@ import { BrowserRouter, Link, NavLink, Route, Routes, useLocation, useParams, us
+ import { ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck, BookOpen, Building2, Check, ChevronRight, ClipboardCheck, Compass, FileText, Grid2X2, HardHat, Home as HomeIcon, Layers3, LockKeyhole, Menu, Package, PencilRuler, Search, ShieldCheck, Sparkles, Users, X } from 'lucide-react';
+ import { services, erpModules } from './data';
+ import { WorkspaceProvider, WorkspaceModule, PreviewDataControls, useWorkspace } from './workspace/Workspace';
++import { AuthProvider } from './api/AuthContext';
++import RequireStaff from './api/RequireStaff';
+ import { sampleGallery } from './sampleGallery';
+ import CustomerWorkspace from './workspace/CustomerWorkspace';
+ import Dashboard from './workspace/Dashboard';
+@@ -74,6 +76,40 @@ function Quote(){return <><PageIntro eyebrow="REQUEST A QUOTE" title="Let’s br
+ function NotFound(){return <section className="wrap not-found"><span className="eyebrow">404 — PAGE NOT FOUND</span><h1>Looks like we’ve<br/>lost our way<span className="green-dot">.</span></h1><p>Let’s get you back to familiar ground.</p><Link className="button button-green" to="/">Back to home <ArrowRight size={16}/></Link></section>}
+ const moduleDescriptions={dashboard:'A clear view of the work that keeps your projects moving.',enquiries:'Review and manage construction enquiries.',customers:'Keep customer details and project relationships organised.',projects:'Plan and follow construction work from start to handover.',designs:'Organise floor plans, drawings, versions and approvals.',materials:'Manage your catalogue, project plans and actual site supply.',site:'Coordinate daily work, visits, issues, delays and changes.',labour:'Organise workers, assignments and attendance.',estimates:'Prepare estimates and quotations for your projects.',expenses:'Review project expenses and approvals.',invoices:'Manage invoices and track their status.',payments:'Review payments, advances and customer ledgers.',communications:'Keep project conversations and communication history together.',team:'Organise team members, roles and permissions.',reports:'Explore project, material, labour and financial reports.',documents:'Keep project documents and drawings in one place.',notifications:'Review important project updates and reminders.',settings:'Configure your company and workspace preferences.'};
+ const moduleIcons={dashboard:Grid2X2,enquiries:ClipboardCheck,customers:Users,projects:Building2,designs:PencilRuler,materials:Package,site:HardHat,labour:Users,estimates:FileText,expenses:FileText,invoices:FileText,payments:Layers3,communications:BookOpen,team:Users,reports:Grid2X2,documents:FileText,notifications:BadgeCheck,settings:Compass};
++/**
++ * The banner must tell the truth about what the user is looking at.
++ * - API configured + loaded → live data notice (no "preview" wording)
++ * - API configured + failed → explicit error, never a silent empty workspace
++ * - API not configured      → the original fictional-preview notice
++ *
++ * In preview mode this renders exactly the original markup (same element order,
++ * same <PreviewDataControls/> position) so the existing preview behaviour and
++ * tests are untouched. Only the message text is computed.
++ */
++function WorkspaceBanner() {
++  const { liveState, liveError, reloadLive } = useWorkspace();
++
++  const message =
++    liveState === 'loading' ? (
++      <><strong>Loading workspace…</strong> Fetching records you are allowed to see.</>
++    ) : liveState === 'error' ? (
++      <><strong>Could not load workspace records.</strong> {liveError} Modules below may show preview data.</>
++    ) : liveState === 'ready' ? (
++      <><strong>Live workspace.</strong> Customers, projects, stages and documents come from the ACW database and are filtered by your role. Modules still marked preview are not connected yet.</>
++    ) : (
++      <><strong>Frontend preview only.</strong> All initial records are fictional samples, not ACW business data. Changes are not saved and samples return on refresh. Do not enter private or financial information.</>
++    );
++
++  return (
++    <div className="erp-banner" role={liveState === 'error' ? 'alert' : undefined}>
++      <LockKeyhole size={18}/>
++      <span>{message}</span>
++      {liveState === 'error' && <button type="button" className="ws-link" onClick={reloadLive}>Retry</button>}
++      {liveState === 'preview' && <PreviewDataControls/>}
++    </div>
++  );
++}
++
+ function Erp(){
+   const { module = 'dashboard', recordId } = useParams();
+   const location=useLocation();
+@@ -91,13 +127,13 @@ function Erp(){
+     </aside>
+     {menu&&<button className="erp-scrim" aria-label="Close navigation" onClick={()=>setMenu(false)}/>}
+     <div className="erp-main"><header className="erp-top"><button className="erp-mobile-trigger" onClick={()=>setMenu(true)} aria-label="Open navigation"><Menu/></button><div><span>Workspace</span><ChevronRight size={15}/><strong>{active[1]}</strong></div><div className="erp-top-actions"><GlobalSearch/><Link to="/">View website <ArrowUpRight size={15}/></Link></div></header>
+-      <div className="erp-content"><div className="erp-banner"><LockKeyhole size={18}/><span><strong>Frontend preview only.</strong> All initial records are fictional samples, not ACW business data. Changes are not saved and samples return on refresh. Do not enter private or financial information.</span><PreviewDataControls/></div>
++      <div className="erp-content"><WorkspaceBanner/>
+         <div className="erp-heading"><div><span className="eyebrow">ACW WORKSPACE</span><h1>{active[1]}</h1><p>{moduleDescriptions[module]}</p></div></div>
+         {recordId ? <CustomerWorkspace key={recordId}/> : module==='dashboard' ? <Dashboard/> : module==='communications' ? <><CommunicationWorkspace/><WorkspaceModule key={`${module}:${location.key}`} module={module}/></> : module==='documents' ? <><ProjectFiles key={location.key}/><details className="pf-register"><summary>Advanced document register</summary><WorkspaceModule key={`${module}:${location.key}`} module={module}/></details></> : <WorkspaceModule key={`${module}:${location.key}`} module={module}/>}
+       </div>
+     </div>
+   </div>;
+ }
+-function App(){return <BrowserRouter><WorkspaceProvider><ScrollTop/><Routes><Route path="/erp" element={<Erp/>}/><Route path="/erp/:module" element={<Erp/>}/><Route path="/erp/:module/:recordId" element={<Erp/>}/><Route path="*" element={<Layout><Routes><Route path="/" element={<Home/>}/><Route path="/about" element={<About/>}/><Route path="/services" element={<Services/>}/><Route path="/services/:slug" element={<ServiceDetail/>}/><Route path="/projects" element={<Collection type="projects"/>}/><Route path="/designs" element={<Collection type="designs"/>}/><Route path="/materials" element={<Collection type="materials"/>}/><Route path="/contact" element={<Contact/>}/><Route path="/quote" element={<Quote/>}/><Route path="*" element={<NotFound/>}/></Routes></Layout>}/></Routes></WorkspaceProvider></BrowserRouter>}
++function App(){return <BrowserRouter><AuthProvider><WorkspaceProvider><ScrollTop/><Routes><Route path="/erp" element={<RequireStaff><Erp/></RequireStaff>}/><Route path="/erp/:module" element={<RequireStaff><Erp/></RequireStaff>}/><Route path="/erp/:module/:recordId" element={<RequireStaff><Erp/></RequireStaff>}/><Route path="*" element={<Layout><Routes><Route path="/" element={<Home/>}/><Route path="/about" element={<About/>}/><Route path="/services" element={<Services/>}/><Route path="/services/:slug" element={<ServiceDetail/>}/><Route path="/projects" element={<Collection type="projects"/>}/><Route path="/designs" element={<Collection type="designs"/>}/><Route path="/materials" element={<Collection type="materials"/>}/><Route path="/contact" element={<Contact/>}/><Route path="/quote" element={<Quote/>}/><Route path="*" element={<NotFound/>}/></Routes></Layout>}/></Routes></WorkspaceProvider></AuthProvider></BrowserRouter>}
+ 
+ createRoot(document.getElementById('root')).render(<App/>);
+diff --git a/src/workspace/Workspace.jsx b/src/workspace/Workspace.jsx
+index 2843186..6ec99f0 100644
+--- a/src/workspace/Workspace.jsx
++++ b/src/workspace/Workspace.jsx
+@@ -15,17 +15,38 @@ import MaterialInsights from './MaterialInsights';
+ import MaterialImage, { MaterialName } from './MaterialImage';
+ import SiteVisitCalendar from './SiteVisitCalendar';
+ import { displayQuantity, normalizeQuantity, remainingQuantity, sumSupply } from './quantityMath';
++import { isApiConfigured } from '../api/client';
++import api from '../api/client';
++import { fetchLiveRecords, LIVE_MODULES } from '../api/liveRecords';
+ 
+ const WorkspaceContext = createContext(null);
+ export function WorkspaceProvider({ children }) {
+   const [records, setRecords] = useState(createSampleRecords);
++  // When VITE_API_URL is configured, real records replace the fictional samples
++  // for the modules the API serves. Everything else keeps its preview data.
++  const [liveState, setLiveState] = useState(isApiConfigured ? 'loading' : 'preview');
++  const [liveError, setLiveError] = useState('');
++  const reloadLive = React.useCallback(async () => {
++    if (!isApiConfigured) return;
++    setLiveState('loading'); setLiveError('');
++    try {
++      const live = await fetchLiveRecords();
++      setRecords(old => ({ ...old, ...live }));
++      setLiveState('ready');
++    } catch (error) {
++      // Keep whatever we have; surface the problem instead of pretending it worked.
++      setLiveError(error.message || 'Could not load workspace records.');
++      setLiveState('error');
++    }
++  }, []);
++  React.useEffect(() => { reloadLive(); }, [reloadLive]);
+   const upsert = (key, record) => setRecords(old => ({ ...old, [key]: record.id ? (old[key] || []).map(item => item.id === record.id ? record : item) : [...(old[key] || []), { ...record, id: crypto.randomUUID() }] }));
+   const saveAttendanceBatch = (entries) => setRecords(old => { const current = old.attendance || []; const keys = new Set(entries.map(entry => `${entry.projectId}|${entry.date}|${entry.workerId}`)); const remaining = current.filter(entry => !keys.has(`${entry.projectId}|${entry.date}|${entry.workerId}`)); return { ...old, attendance: [...remaining, ...entries.map(entry => ({ ...entry, id: current.find(oldEntry => oldEntry.projectId === entry.projectId && oldEntry.date === entry.date && oldEntry.workerId === entry.workerId)?.id || crypto.randomUUID() }))] }; });
+   const clearPreview = () => setRecords({});
+   const restoreSamples = () => setRecords(createSampleRecords());
+   const loadExtendedSamples = () => setRecords(createExtendedSampleRecords());
+   const remove = (key, id) => setRecords(old => ({ ...old, [key]: (old[key] || []).filter(item => item.id !== id) }));
+-  return <WorkspaceContext.Provider value={{ records, upsert, remove, saveAttendanceBatch, clearPreview, restoreSamples, loadExtendedSamples }}>{children}</WorkspaceContext.Provider>;
++  return <WorkspaceContext.Provider value={{ records, upsert, remove, saveAttendanceBatch, clearPreview, restoreSamples, loadExtendedSamples, liveState, liveError, reloadLive }}>{children}</WorkspaceContext.Provider>;
+ }
+ export const useWorkspace = () => useContext(WorkspaceContext);
+ const allViews = Object.values(workspaceViews).flat();
+@@ -105,9 +126,10 @@ export function Dialog({ title, onClose, children }) {
+ }
+ export function PreviewDataControls() {
+   const { clearPreview, restoreSamples, loadExtendedSamples } = useWorkspace();
++  React.useEffect(() => { console.log('[DBG] MOUNT'); return () => console.log('[DBG] UNMOUNT'); }, []);
+   const [action, setAction] = useState('');
+   const [notice, setNotice] = useState('');
+-  const apply = () => { if (action === 'clear') clearPreview(); else if (action === 'extended') loadExtendedSamples(); else restoreSamples(); setNotice(action === 'clear' ? 'All preview records cleared for this session.' : action === 'extended' ? 'Large fictional demo loaded for this session.' : 'Fictional sample records restored.'); setAction(''); };
++  const apply = () => { console.log('[DBG] apply'); if (action === 'clear') clearPreview(); else if (action === 'extended') loadExtendedSamples(); else restoreSamples(); setNotice(action === 'clear' ? 'All preview records cleared for this session.' : action === 'extended' ? 'Large fictional demo loaded for this session.' : 'Fictional sample records restored.'); setAction(''); };
+   return <div className="sample-controls"><div className="sample-control-buttons"><button type="button" onClick={() => {setNotice('');setAction('clear');}}>Clear preview</button><button type="button" onClick={() => {setNotice('');setAction('restore');}}>Restore samples</button><button type="button" onClick={() => {setNotice('');setAction('extended');}}>Load large demo</button></div>{notice && <span role="status">{notice}</span>}{action && <Dialog title={action === 'clear' ? 'Clear preview records?' : action === 'extended' ? 'Load large fictional demo?' : 'Restore sample records?'} onClose={() => setAction('')}><div className="ws-details"><p className="ws-form-note">This replaces all current in-memory records, including anything you entered during this session. Nothing is stored permanently. On refresh, the fictional samples return.</p><div className="ws-actions"><button type="button" className="ws-button ws-secondary" onClick={() => setAction('')}>Cancel</button><button type="button" className="ws-button ws-danger" onClick={apply}>{action === 'clear' ? 'Clear all preview records' : action === 'extended' ? 'Replace with large demo' : 'Replace with samples'}</button></div></div></Dialog>}</div>;
+ }
+ export function PreviewFile({ file }) {
+@@ -135,6 +157,50 @@ function LineItemsEditor({ items, onChange }) {
+ function LineItemsSummary({ items }) {
+   return <section className="ws-item-summary"><h3>Line items</h3><p>No totals are calculated in this preview.</p><div className="ws-table-wrap"><table className="ws-table"><thead><tr><th>Description</th><th>Quantity</th><th>Unit</th><th>Rate (₹)</th><th>Discount (%)</th><th>Tax (%)</th></tr></thead><tbody>{items.map((item,index)=><tr key={item.key || index}><td>{item.description}</td><td>{item.quantity}</td><td>{item.unit}</td><td>{item.rate}</td><td>{item.discount || '—'}</td><td>{item.tax || '—'}</td></tr>)}</tbody></table></div></section>;
+ }
++
++/**
++ * Writes a workspace form to the API. Field names differ slightly from the
++ * preview records, so the mapping is explicit here rather than implicit.
++ */
++async function persistLiveRecord(viewId, record) {
++  if (viewId === 'customers') {
++    const body = {
++      name: record.name,
++      phone: record.phone,
++      email: record.email || undefined,
++      city: record.city || undefined,
++      status: (record.status || 'prospect').toLowerCase(),
++      notes: record.notes || undefined
++    };
++    return record.id ? api.updateCustomer(record.id, body) : api.createCustomer(body);
++  }
++  if (viewId === 'projects') {
++    const body = {
++      name: record.name,
++      customerId: record.customerId,
++      type: (record.type || 'residential').toLowerCase(),
++      status: record.status ? record.status.toLowerCase().replace(/ /g, '_') : 'planning',
++      location: record.location || undefined,
++      startDate: record.startDate || undefined,
++      targetCompletionDate: record.completionDate || undefined,
++      description: record.description || undefined
++    };
++    return record.id ? api.updateProject(record.id, body) : api.createProject(body);
++  }
++  if (viewId === 'stages') {
++    const body = {
++      name: record.name,
++      progress: record.progress === '' || record.progress == null ? undefined : Number(record.progress),
++      plannedStart: record.plannedStart || undefined,
++      plannedEnd: record.plannedDate || undefined,
++      assigneeName: record.assignee || undefined,
++      status: record.status ? record.status.toLowerCase().replace(/ /g, '_') : 'not_started'
++    };
++    return record.id ? api.updateStage(record.projectId, record.id, body) : api.createStage(record.projectId, body);
++  }
++  throw new Error('This module is not connected to the API yet.');
++}
++
+ function RecordForm({ view, initial, records, onClose, onSave }) {
+   const [values, setValues] = useState(initial || {});
+   const [error, setError] = useState('');
+@@ -296,7 +362,22 @@ export function WorkspaceModule({ module }) {
+     {notice && <p className="ws-notice" role="status">{notice}</p>}
+     {list.length ? <>{isDrawingLibrary && drawingLayout === 'cards' ? <DrawingCards items={list.slice((currentPage-1)*8,currentPage*8)} projects={records.projects || []} onOpen={setDetails}/> : view.id === 'customers' ? <div className="ws-customer-grid">{list.slice((currentPage-1)*8,currentPage*8).map(item => { const count=(records.projects || []).filter(project=>project.customerId===item.id).length; const initials=item.name?.split(/\s+/).filter(Boolean).slice(0,2).map(part=>part[0]).join('').toUpperCase(); return <article className="ws-customer-card" key={item.id}><Link className="ws-customer-card-link" to={`/erp/customers/${encodeURIComponent(item.id)}`}><span className="ws-customer-avatar">{initials}</span><span><strong>{item.name}</strong><small>{item.city || 'City not specified'} · {item.status || 'Status not specified'}</small></span><ArrowUpRight size={16}/></Link><div className="ws-customer-card-foot"><span>{count} linked {count === 1 ? 'project' : 'projects'}</span><button type="button" className="ws-link" onClick={()=>setDetails(item)}>View</button></div></article>; })}</div> : <div className="ws-table-wrap"><table className="ws-table"><thead><tr>{view.columns.map(key => <th key={key} scope="col"><button onClick={() => changeSort(key)}>{fieldLabel(view,key)}{sort.key === key && (sort.ascending ? <ArrowUp size={12}/> : <ArrowDown size={12}/>)}</button></th>)}<th scope="col">Actions</th></tr></thead><tbody>{list.slice((currentPage-1)*8,currentPage*8).map(item => <tr key={item.id}>{view.columns.map(key => <td key={key} className={key === 'remaining' && remainingQuantity(item.quantity,netSupplied(records,item.projectId,item.materialId)) < 0 ? 'ws-over' : ''}>{((view.id === 'materials' && key === 'name') || (['materialPlans','materialSupplies'].includes(view.id) && key === 'materialId')) ? <MaterialName material={view.id === 'materials' ? item : (records.materials || []).find(m=>m.id===item.materialId)}/> : displayValue(view,item,key,records)}</td>)}<td><button className="ws-link" onClick={() => setDetails(item)}>View</button>{view.id === 'estimates' && <button type="button" className="ws-link eb-table-action" aria-label={`Build estimate ${item.name}`} onClick={()=>setBuilder({initial:item})}>Builder</button>}{view.id === 'materialPlans' && <span className="mi-actions"><button type="button" className="ws-link" aria-label={`Record delivery for ${getLabel('materials',item.materialId,records)}`} onClick={()=>{setTab(2);setPage(1);setQuery('');setEditing({projectId:item.projectId,materialId:item.materialId,kind:'Delivery'});setNotice('')}}>+ Delivery</button><button type="button" className="ws-link" aria-label={`Record return for ${getLabel('materials',item.materialId,records)}`} onClick={()=>{setTab(2);setPage(1);setQuery('');setEditing({projectId:item.projectId,materialId:item.materialId,kind:'Return'});setNotice('')}}>Return</button></span>}</td></tr>)}</tbody></table></div>}<div className="ws-pagination"><span>Page {currentPage} of {pages}</span><div><button disabled={currentPage <= 1} onClick={() => setPage(currentPage-1)}>Previous</button><button disabled={currentPage >= pages} onClick={() => setPage(currentPage+1)}>Next</button></div></div></> : <div className="erp-empty"><FileText size={32}/><h3>{query || (isDrawingLibrary && (drawingProject !== 'all' || drawingCategory !== 'All drawings')) || (module === 'materials' && (materialProject !== 'all' || materialCategory !== 'all')) ? 'No matching records' : `No ${view.title.toLowerCase()} yet`}</h3><p>{query || (isDrawingLibrary && (drawingProject !== 'all' || drawingCategory !== 'All drawings')) || (module === 'materials' && (materialProject !== 'all' || materialCategory !== 'all')) ? 'Try another search, project or category.' : 'Add a temporary record to explore this interface. Changes are not saved; fictional samples return after refresh.'}</p>{query && <button onClick={() => setQuery('')}>Clear search</button>}</div>}
+     {bulk && <BulkAttendance records={records} onClose={() => setBulk(false)} onSave={entries => { saveAttendanceBatch(entries); setBulk(false); setPage(1); setNotice(`${entries.length} attendance preview ${entries.length === 1 ? 'entry' : 'entries'} updated for this session only.`); }}/>}
+-    {editing && <RecordForm view={view} initial={editing} records={records} onClose={() => setEditing(null)} onSave={values => { const { _revision, ...record } = values; if (view.id === 'designs' && (!editing?.id || editing.status !== record.status)) record.history = [...(record.history || []), { status: record.status, note: editing?._revision ? 'New revision created' : editing?.id ? 'Status changed in preview form' : 'Drawing added to preview', date: new Date().toISOString() }]; upsert(view.id, record); setEditing(null); setNotice('Preview updated for this session only.'); setPage(1); }}/>}
++    {editing && <RecordForm view={view} initial={editing} records={records} onClose={() => setEditing(null)} onSave={async values => { const { _revision, ...record } = values; if (view.id === 'designs' && (!editing?.id || editing.status !== record.status)) record.history = [...(record.history || []), { status: record.status, note: editing?._revision ? 'New revision created' : editing?.id ? 'Status changed in preview form' : 'Drawing added to preview', date: new Date().toISOString() }];
++      // Live modules persist to the ACW database; everything else stays a session preview.
++      if (isApiConfigured && LIVE_MODULES.has(view.id)) {
++        try {
++          await persistLiveRecord(view.id, record);
++          await reloadLive();
++          setEditing(null);
++          // Settings is a placeholder module with no API yet — say so.
++          setNotice(view.id === 'settings' ? 'Preview only — company settings are not saved.' : 'Saved to the ACW database.');
++          setPage(1);
++        } catch (error) {
++          setNotice(error.message || 'Could not save this record.');
++        }
++        return;
++      }
++      upsert(view.id, record); setEditing(null); setNotice('Preview updated for this session only.'); setPage(1); }}/>}
+     {details && <RecordDetails view={view} item={details} records={records} onClose={() => setDetails(null)} onNavigate={(target, viewId) => { setDetails(null); if (target === module) { const index = views.findIndex(entry => entry.id === viewId); if (index >= 0) changeTab(index); } else { navigate(`/erp/${target}`, { state: { workspaceView: viewId } }); } }} onEdit={() => { setEditing(details); setDetails(null); }} onRevise={() => { setEditing({ ...details, id: undefined, familyId: details.familyId || details.id, version: '', status: 'Draft', attachment: null, sampleImage: undefined, history: [], _revision: true }); setDetails(null); }} onReview={(status,note) => { const next = { ...details, status, history: [...(details.history || []), { status, note, date: new Date().toISOString() }] }; upsert(view.id, next); setDetails(next); setNotice('Review status updated in this temporary preview only.'); }} onDelete={() => { if (view.id === 'materialSupplies' && netSupplied(records, details.projectId, details.materialId, details.id) < 0) { setNotice('Remove related returns before removing this delivery.'); } else { remove(view.id, details.id); setNotice('Preview record removed.'); setPage(1); } setDetails(null); }}/>}
+   </section></>;
+ }
+diff --git a/vite.config.js b/vite.config.js
+index 5d56769..30e5875 100644
+--- a/vite.config.js
++++ b/vite.config.js
+@@ -1,3 +1,24 @@
+ import { defineConfig } from 'vite';
+ import react from '@vitejs/plugin-react';
+-export default defineConfig({ plugins: [react()], server: { host: '0.0.0.0', port: 5173, allowedHosts: true }, preview: { host: '0.0.0.0', allowedHosts: true } });
++
++/**
++ * The API origin is only used by the dev/preview proxy so the browser can call
++ * a relative path (`VITE_API_URL=/api/v1`). That keeps cookies first-party and
++ * avoids CORS entirely during local development.
++ */
++const apiTarget = process.env.ACW_API_ORIGIN || 'http://127.0.0.1:4000';
++
++const proxy = {
++  '/api': {
++    target: apiTarget,
++    changeOrigin: false,
++    // Cookies must come back to the dev-server origin to be stored.
++    cookieDomainRewrite: ''
++  }
++};
++
++export default defineConfig({
++  plugins: [react()],
++  server: { host: '0.0.0.0', port: 5173, allowedHosts: true, proxy },
++  preview: { host: '0.0.0.0', allowedHosts: true, proxy }
++});

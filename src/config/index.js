@@ -28,6 +28,12 @@ const schema = z
       .min(1)
       .refine(v => /^mongodb(\+srv)?:\/\//.test(v), 'must start with mongodb:// or mongodb+srv://'),
     MONGODB_SERVER_SELECTION_TIMEOUT_MS: z.coerce.number().int().min(1000).default(10000),
+    /**
+     * Database name. Required in non-test environments: MongoDB silently falls
+     * back to a database called "test" when the URI has no path, which is an
+     * easy way to write production data into the wrong place.
+     */
+    MONGODB_DB_NAME: z.string().default(''),
 
     JWT_ACCESS_SECRET: z
       .string()
@@ -83,6 +89,13 @@ const schema = z
     }
     if (env.STORAGE_DRIVER === 's3' && (!env.S3_BUCKET || !env.S3_REGION)) {
       ctx.addIssue({ code: 'custom', path: ['S3_BUCKET'], message: 'S3_BUCKET and S3_REGION are required when STORAGE_DRIVER=s3' });
+    }
+    if (env.NODE_ENV !== 'test' && !env.MONGODB_DB_NAME.trim() && !/^mongodb(\+srv):\/\/[^/]+\/([A-Za-z0-9_-]+)(\?|$)/.test(env.MONGODB_URI)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MONGODB_DB_NAME'],
+        message: 'is required (or put the database name in MONGODB_URI, e.g. .../acw?retryWrites=true)'
+      });
     }
     const origins = csv(env.CORS_ORIGINS);
     if (origins.length === 0) {
